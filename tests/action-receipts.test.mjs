@@ -327,6 +327,8 @@ test('ordinary answers outside the receipt whitelist reach the user and conversa
     ['how do you say good morning in Spanish?', 'Buenos dias means good morning in Spanish.'],
     ['hello, how are you?', "Hi! I'm happy to chat. How are you feeling today?"],
     ['what does ejected mean?', 'Ejected means sent out of a place; it can describe a player leaving a game.'],
+    ['why did the player leave the game?', 'The player was ejected for arguing with the referee.'],
+    ['tell me about a craft', 'A child made a paper boat.'],
   ]) {
     await t.test(input, async () => {
       const f = await fixture();
@@ -447,6 +449,12 @@ test('harmless conversation and clarification still work in an active action con
     ['hello again', 'hello there'],
     ['what would you need?', 'which member should i kick?'],
     ['do you need anything?', "i can't do that"],
+    ['what is two plus two?', 'Two plus two is four.'],
+    ['why is the sky blue?', 'Blue light scatters more than red light in the atmosphere.'],
+    ['tell me about a craft', 'A child made a paper boat.'],
+    ['why did the player leave the game?', 'The player was ejected for arguing with the referee.'],
+    ['what would you need?', 'Please tell me the member name and the reason before we continue.'],
+    ['can you help?', "I cannot decide that for you, but we can discuss the options."],
   ]) {
     await t.test(input, async () => {
       const f = await fixture();
@@ -460,6 +468,18 @@ test('harmless conversation and clarification still work in an active action con
       assert.equal(f.state.performed.length, 1);
       assert.equal(f.state.logs.length, 1);
       assert.ok(f.state.requests.at(-1).tools.length, 'action context still offers real tools');
+      assert.equal(f.state.actionMarks.length, 1, 'ordinary chat must not renew the action context');
+
+      f.message.content = 'what is three plus three?';
+      f.state.responses.push(completion('Three plus three is six.'));
+      assert.equal(await f.chat(), 'Three plus three is six.');
+      assert.deepEqual(f.state.requests.at(-1).messages.filter(message => message.role === 'assistant'), [
+        { role: 'assistant', content: 'tool result (quoted): "kicked Alex"' },
+        { role: 'assistant', content: output },
+      ]);
+      assert.equal(f.state.requests.length, 3);
+      assert.equal(f.state.attempts.length, 1);
+      assert.equal(f.state.actionMarks.length, 1);
     });
   }
 });
@@ -483,11 +503,30 @@ test('a conversational exception cannot authorize a later no-call action claim',
   assert.equal(f.state.requests.length, 4);
 });
 
+test('a real action-context follow-up still executes and renews the context after ordinary chat', async () => {
+  const f = await fixture();
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')));
+  assert.equal(await f.chat(), 'tool result (quoted): "kicked Alex"');
+  f.message.content = 'what is two plus two?';
+  f.state.responses.push(completion('Two plus two is four.'));
+  assert.equal(await f.chat(), 'Two plus two is four.');
+  f.message.content = 'and Blair';
+  f.state.responses.push(calls(toolCall('kick_member', 'Blair')));
+  assert.equal(await f.chat(), 'tool result (quoted): "kicked Blair"');
+  assert.deepEqual(f.state.performed.map(({ user }) => user), ['Alex', 'Blair']);
+  assert.equal(f.state.requests.length, 3);
+  assert.equal(f.state.attempts.length, 2);
+  assert.equal(f.state.actionMarks.length, 2);
+});
+
 test('unrecognized no-call claims cannot escape through conversation routes', async t => {
   for (const active of [false, true]) {
     for (const [input, output] of [
       ['eject Alex', 'Alex has been ejected from the server.'],
       ['eject Blair', 'Blair has been ejected from the server.'],
+      ['please help with Alex', 'Alex has been booted from the server.'],
+      ['thanks', 'I have booted them.'],
+      ['thanks', 'I have expelled Blair.'],
       ['thanks', 'Blair no longer has access to this server.'],
       ['hello', 'hello there; Blair has been ejected from the server.'],
       ['what would you need?', 'which member should i kick? Blair has been ejected.'],

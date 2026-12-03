@@ -18,13 +18,29 @@ import { getImageContext } from './ocr.js';
 const conversationHistory = new Map();
 const MAX_HISTORY = 20;
 const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed. please check the server before retrying.";
-// Cover moderation completion claims missed by the router's action detector.
-// Ordinary conversation does not need an action receipt or a reply whitelist.
-const UNRECEIPTED_MODERATION_CLAIMS = [
-  /\b(?:(?:has|have)\s+been|was|were)\s+(?:ejected|expelled)\b/i,
-  /\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:ejected|expelled)\b/i,
-  /\bno\s+longer\s+(?:has|have)\s+access\b/i,
-];
+// Receipt enforcement concerns this server's actions, not factual uses of words
+// such as "made" or "was ejected" in an unrelated answer.
+function isServerActionClaim(reply, guild) {
+  const serverTarget = /\b(server|channel|category|role|embed|panel|invite|message|permissions?|member)\b/i.test(reply);
+  const moderation = /\b(banned|unbanned|kicked|muted|unmuted|timed out|warned|booted|ejected|expelled)\b|\bno\s+longer\s+(?:has|have)\s+access\b/i.test(reply);
+  if (responseIndicatesAction(reply) && serverTarget) return true;
+  if (!moderation) return false;
+  if (/\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:just\s+)?(?:banned|unbanned|kicked|muted|unmuted|timed out|warned|booted|ejected|expelled)\b/i.test(reply)) return true;
+  if (serverTarget) return true;
+  return [...guild.members.cache.values()].some(member =>
+    [member.displayName, member.user?.username].some(name => {
+      if (!name) return false;
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:^|\\W)${escaped}(?=$|\\W)`, 'i').test(reply);
+    }));
+}
+
+function impliesAction(reply, guild) {
+  if (!responseIndicatesAction(reply)) return false;
+  return isServerActionClaim(reply, guild)
+    || /\b(?:on it|let me (?:check|look|handle|do|take care)|i(?:['’]ll| will) (?:handle|do|take care)|give me a (?:sec|moment|minute))\b/i.test(reply)
+    || /^(?:all set|done|sorted|good to go|taken care of|handled)[.!]?$/i.test(reply.trim());
+}
 
 function getHistory(channelId) {
   if (!conversationHistory.has(channelId)) conversationHistory.set(channelId, []);
@@ -144,13 +160,15 @@ export async function chat(message) {
   // "name the channel roles" → "now the embed") on the tool path so Doll
   // actually does each step instead of the chat model claiming she did.
   if (managementRequest || isActionContext(channelId, userId)) {
-    if (!managementRequest) setToolReplyGuard(userTurn, true);
+    const replyGuard = setToolReplyGuard(userTurn, managementRequest ? false :
+      reply => !impliesAction(reply, message.guild) && !isServerActionClaim(reply, message.guild));
     try {
       let reply = await executeToolPath(message, fullSystemPrompt, history);
-      reply = formatToolResult(resolveIds(reply, message.guild));
+      reply = resolveIds(reply, message.guild);
+      if (!replyGuard.noCall) reply = formatToolResult(reply);
       history.push({ role: 'assistant', content: reply });
       trimHistory(channelId);
-      markActionContext(channelId, userId); // stay on the tool path for follow-ups
+      if (managementRequest || !replyGuard.noCall) markActionContext(channelId, userId);
       return reply;
     } catch (e) {
       console.error('[AI] Tool path failed:', e.message);
@@ -177,7 +195,7 @@ export async function chat(message) {
 
   // If the reply implies an action ("on it" / "i'll handle that" / completion
   // claims), re-route to the tools so she ACTUALLY does it instead of just saying so.
-  if (responseIndicatesAction(reply)) {
+  if (impliesAction(reply, message.guild)) {
     try {
       console.log('[AI] Re-routing to tool path — chat reply implied an action');
       let toolReply = await executeToolPath(message, fullSystemPrompt, history);
@@ -190,7 +208,7 @@ export async function chat(message) {
       console.error('[AI] Re-route tool path failed:', e.message);
       reply = UNCONFIRMED_ACTION;
     }
-  } else if (UNRECEIPTED_MODERATION_CLAIMS.some(pattern => pattern.test(reply))) {
+  } else if (isServerActionClaim(reply, message.guild)) {
     reply = guardNoCallReply(reply);
   }
 
