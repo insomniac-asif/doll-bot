@@ -82,6 +82,23 @@ async function callWithRetry(provider, messages, opts) {
  * @returns {{ provider: string, response: object }}
  */
 export async function chatCompletion(messages, opts = {}) {
+  // Tool receipts are the evidence for this turn. Relay them directly rather
+  // than letting a synthesis call turn a denial, failure, or pending action
+  // into a success claim (or expand the scope of a successful action).
+  let firstReceipt = messages.length;
+  while (firstReceipt > 0 && messages[firstReceipt - 1].role === 'tool') firstReceipt--;
+  if (firstReceipt < messages.length) {
+    const content = messages.slice(firstReceipt).map(message =>
+      typeof message.content === 'string' && message.content.trim()
+        ? message.content
+        : "i couldn't confirm whether that action completed."
+    ).join('\n');
+    return {
+      provider: 'tool-results',
+      response: { choices: [{ message: { role: 'assistant', content } }] },
+    };
+  }
+
   const { tools = null, maxTokens = 600, temperature = 0.7, json = false } = opts;
   const order = PRIMARY === 'deepseek' ? ['deepseek', 'mistral'] : ['mistral', 'deepseek'];
 

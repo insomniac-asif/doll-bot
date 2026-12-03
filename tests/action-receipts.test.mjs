@@ -1,0 +1,275 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+let fixtureId = 0;
+const dataModule = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+
+// Load the real ESM sources with only their import boundaries replaced. This
+// needs no Discord installation, credentials, config files, or network access.
+async function sourceModule(path, imports = {}, prelude = '') {
+  const source = await readFile(new URL(`../${path}`, import.meta.url), 'utf8');
+  const linked = source.replace(/\bfrom\s+(['"])([^'"]+)\1/g, (match, quote, specifier) => {
+    assert.ok(Object.hasOwn(imports, specifier), `unmapped import in ${path}: ${specifier}`);
+    return `from ${quote}${imports[specifier]}${quote}`;
+  });
+  return dataModule(`${prelude}\n${linked}\n//# sourceURL=offline-${path}`);
+}
+
+class Collection extends Map {
+  find(predicate) { return [...this.values()].find(predicate); }
+}
+
+const completion = content => ({ role: 'assistant', content });
+const toolCall = (name, user, id = name) => ({
+  id, type: 'function', function: { name, arguments: JSON.stringify({ user }) },
+});
+const calls = (...tool_calls) => ({ role: 'assistant', content: null, tool_calls });
+
+async function fixture({ moderator = true, featureEnabled = true, kickable = true, transportError } = {}) {
+  const stateUrl = dataModule(`export const state = {}; // fixture ${++fixtureId}`);
+  const { state } = await import(stateUrl);
+  Object.assign(state, {
+    responses: [], requests: [], attempts: [], performed: [], logs: [], issues: [],
+    confirmations: [], approvals: [], actionMarks: [], featureEnabled,
+  });
+  state.fetch = async (_url, options) => {
+    state.requests.push(JSON.parse(options.body));
+    const next = state.responses.shift();
+    assert.ok(next, 'unexpected model request (all requests must be scripted offline)');
+    if (next.error) throw next.error;
+    return { ok: true, json: async () => ({ choices: [{ message: next }] }) };
+  };
+
+  const boundary = dataModule(`
+    import { state } from '${stateUrl}';
+    export const getConfig = () => ({ modRoles: [], aiChannels: [] });
+    export const saveConfig = () => { throw new Error('unexpected config write'); };
+    export const updateConfig = saveConfig;
+    export const getSystemPrompt = () => 'offline test';
+    export const getServerContext = () => '';
+    export const getMemory = () => ({ notes: [] });
+    export const getGuildMemory = () => [];
+    export const getFaqContext = () => '';
+    export const getVaultContext = () => '';
+    export const getImageContext = async () => '';
+    export const isEnabled = () => false;
+    export const isCategoryEnabled = () => state.featureEnabled;
+    export const checkTool = () => ({ allowed: true });
+    export const checkHeavy = checkTool;
+    export const logIssue = (...args) => state.issues.push(args);
+    export const logAction = async (...args) => { state.logs.push(args); };
+    export const modActionEmbed = value => value;
+    export const recordUndo = () => { throw new Error('unexpected undo write'); };
+    export const requestApproval = async (...args) => { state.approvals.push(args); return false; };
+    export const requestConfirmation = async (...args) => { state.confirmations.push(args); return true; };
+    export const defaultPreview = name => 'confirm ' + name;
+    export const isActiveConversation = () => false;
+    export const dollSpokeRecently = () => false;
+    export const isActionContext = (channel, user) => state.actionMarks.some(([c, u]) => c === channel && u === user);
+    export const markActionContext = (...args) => state.actionMarks.push(args);
+  `);
+  // Lexical fakes prevent even reading real process.env or calling real fetch.
+  const providerUrl = await sourceModule('src/features/aiProvider.js', {}, `
+    import { state } from '${stateUrl}';
+    const process = { env: { PRIMARY_AI: 'mistral', MISTRAL_API_KEY: 'fixture' } };
+    const fetch = (...args) => state.fetch(...args);
+  `);
+  const registryUrl = await sourceModule('src/features/toolRegistry.js', {}, `// fixture ${fixtureId}`);
+  const resolverUrl = await sourceModule('src/features/resolvers.js');
+  const rolesUrl = await sourceModule('src/features/roles.js', { '../config.js': boundary });
+  const modUrl = await sourceModule('src/skills/modSkills.js', {
+    '../features/toolRegistry.js': registryUrl,
+    '../features/resolvers.js': resolverUrl,
+    '../features/logging.js': boundary,
+    '../config.js': boundary,
+    '../features/undoStack.js': boundary,
+  });
+  await import(modUrl);
+  const routerUrl = await sourceModule('src/features/toolRouter.js', {
+    './toolRegistry.js': registryUrl, './roles.js': rolesUrl,
+    './approvals.js': boundary, './confirmations.js': boundary,
+    './rateLimiter.js': boundary, './featureToggle.js': boundary,
+    './aiProvider.js': providerUrl, './devMonitor.js': boundary,
+  }, 'const process = { env: {} };');
+  const aiUrl = await sourceModule('src/features/ai.js', {
+    '../config.js': boundary, './personality.js': boundary,
+    './conversationTracker.js': boundary, './serverAwareness.js': boundary,
+    './memory.js': boundary, './toolRouter.js': routerUrl,
+    './faq.js': boundary, './featureToggle.js': boundary,
+    './aiProvider.js': providerUrl, './vault.js': boundary, './ocr.js': boundary,
+  });
+  const { chat } = await import(aiUrl);
+  const provider = await import(providerUrl);
+
+  const members = new Collection();
+  for (const [id, displayName] of [['100000000000000001', 'Alex'], ['100000000000000002', 'Blair']]) {
+    members.set(id, {
+      id, displayName, kickable, user: { username: displayName.toLowerCase(), tag: `${displayName}#0000` },
+      async kick(reason) {
+        state.attempts.push({ action: 'kick', user: displayName, reason });
+        const error = typeof transportError === 'function' ? transportError(displayName) : transportError;
+        if (error) throw error;
+        state.performed.push({ action: 'kick', user: displayName, reason });
+      },
+    });
+  }
+  const guild = {
+    id: 'offline-guild', ownerId: 'offline-owner', members: { cache: members },
+    channels: { cache: new Collection() }, roles: { cache: new Collection() },
+  };
+  const message = {
+    id: 'offline-message', content: 'kick Alex', guild,
+    member: { id: 'offline-moderator', displayName: 'Moderator', guild,
+      permissions: { has: permission => moderator && permission === 'Administrator' } },
+    author: { id: 'offline-moderator', username: 'moderator' },
+    client: { user: { id: 'offline-bot' } },
+    channel: { id: 'offline-channel', messages: { fetch: async () => [] } },
+  };
+  return { state, message, provider, chat: () => chat(message) };
+}
+
+test('successful fake kick supports only the exact target and action receipt', async () => {
+  const f = await fixture();
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')), completion('kicked Alex and banned Blair.'));
+  assert.equal(await f.chat(), 'kicked Alex');
+  assert.deepEqual(f.state.performed, [{ action: 'kick', user: 'Alex', reason: 'Kicked by Moderator via AI' }]);
+  assert.equal(f.state.logs.length, 1);
+  assert.equal(f.state.requests.length, 1);
+  assert.equal(f.state.responses.length, 1, 'unsupported narration must remain unused');
+});
+
+test('permission denial cannot be narrated as a performed kick', async () => {
+  const f = await fixture({ moderator: false });
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')), completion('kicked Alex'));
+  assert.equal(await f.chat(), 'denied: you need a mod role or admin permission for that');
+  assert.equal(f.state.attempts.length, 0);
+  assert.equal(f.state.logs.length, 0);
+  assert.equal(f.state.requests.length, 1);
+});
+
+test('disabled moderation produces its refusal receipt without a Discord call', async () => {
+  const f = await fixture({ featureEnabled: false });
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')), completion('kicked Alex'));
+  assert.equal(await f.chat(), 'the mod feature is turned off for this server');
+  assert.equal(f.state.attempts.length, 0);
+  assert.equal(f.state.requests.length, 1);
+});
+
+test('fake Discord permission error produces a failed receipt, never success', async () => {
+  const f = await fixture({ transportError: new Error('Missing Permissions (50013)') });
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')), completion('kicked Alex'));
+  assert.equal(await f.chat(), 'failed: Missing Permissions (50013)');
+  assert.equal(f.state.attempts.length, 1);
+  assert.equal(f.state.performed.length, 0);
+  assert.equal(f.state.logs.length, 0);
+  assert.equal(f.state.issues.length, 1);
+  assert.equal(f.state.requests.length, 1);
+});
+
+test('fake Discord timeout cannot become a completed-action claim', async () => {
+  const f = await fixture({ transportError: new Error('Discord request timed out; outcome unknown') });
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')), completion('kicked Alex'));
+  assert.equal(await f.chat(), 'failed: Discord request timed out; outcome unknown');
+  assert.equal(f.state.attempts.length, 1);
+  assert.equal(f.state.performed.length, 0);
+  assert.equal(f.state.requests.length, 1);
+});
+
+test('target hierarchy refusal is retained instead of model success', async () => {
+  const f = await fixture({ kickable: false });
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')), completion('kicked Alex'));
+  assert.match(await f.chat(), /^i can't kick Alex/);
+  assert.equal(f.state.attempts.length, 0);
+  assert.equal(f.state.requests.length, 1);
+});
+
+test('ban awaiting confirmation remains pending and does not execute', async () => {
+  const f = await fixture();
+  f.message.content = 'ban Alex';
+  f.state.responses.push(calls(toolCall('ban_member', 'Alex')), completion('banned Alex'));
+  assert.match(await f.chat(), /Nothing has happened yet/);
+  assert.equal(f.state.confirmations.length, 1);
+  assert.equal(f.state.attempts.length, 0);
+  assert.equal(f.state.performed.length, 0);
+  assert.equal(f.state.logs.length, 0);
+  assert.equal(f.state.requests.length, 1);
+});
+
+test('mixed receipts confirm only the successful kick and retain the failed target', async () => {
+  const f = await fixture({ transportError: name => name === 'Blair' ? new Error('Missing Permissions (50013)') : null });
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex', 'first'), toolCall('kick_member', 'Blair', 'second')),
+    completion('kicked Alex and Blair, and banned them both.'));
+  assert.equal(await f.chat(), 'kicked Alex\nfailed: Missing Permissions (50013)');
+  assert.deepEqual(f.state.performed.map(({ user }) => user), ['Alex']);
+  assert.equal(f.state.attempts.length, 2);
+  assert.equal(f.state.logs.length, 1);
+  assert.equal(f.state.requests.length, 1);
+});
+
+test('management tool-path outage returns uncertainty without a second attempt', async () => {
+  const f = await fixture();
+  f.state.responses.push({ error: new Error('offline provider timeout') }, completion('kicked Alex'));
+  assert.match(await f.chat(), /couldn't confirm/);
+  assert.equal(f.state.attempts.length, 0);
+  assert.equal(f.state.requests.length, 1);
+  assert.equal(f.state.actionMarks.length, 0);
+});
+
+test('failed chat reroute discards the fabricated claim, including from history', async () => {
+  const f = await fixture();
+  f.message.content = 'please help with Alex';
+  f.state.responses.push(completion('kicked Alex and banned Blair.'), { error: new Error('offline provider timeout') });
+  const reply = await f.chat();
+  assert.match(reply, /couldn't confirm/);
+  assert.doesNotMatch(reply, /kicked|banned|done/);
+  assert.equal(f.state.requests.length, 2);
+  assert.equal(f.state.attempts.length, 0);
+  assert.equal(f.state.actionMarks.length, 0);
+  f.message.content = 'hello again';
+  f.state.responses.push(completion('hello'));
+  assert.equal(await f.chat(), 'hello');
+  const history = f.state.requests.at(-1).messages.filter(message => message.role === 'assistant');
+  assert.deepEqual(history, [{ role: 'assistant', content: reply }]);
+});
+
+test('successful chat reroute replaces intent with the exact real tool receipt', async () => {
+  const f = await fixture();
+  f.message.content = 'please help with Alex';
+  f.state.responses.push(completion('on it'), calls(toolCall('kick_member', 'Alex')));
+  assert.equal(await f.chat(), 'kicked Alex');
+  assert.equal(f.state.performed.length, 1);
+  assert.equal(f.state.requests.length, 2);
+});
+
+test('ordinary conversation still uses the fake provider without moderation', async () => {
+  const f = await fixture();
+  f.message.content = 'hello';
+  f.state.responses.push(completion('hello there'));
+  assert.equal(await f.chat(), 'hello there');
+  assert.equal(f.state.requests.length, 1);
+  assert.equal(f.state.attempts.length, 0);
+});
+
+test('only the current trailing tool receipts can support a reply', async () => {
+  const f = await fixture();
+  const { response } = await f.provider.chatCompletion([
+    { role: 'assistant', tool_calls: [toolCall('kick_member', 'Alex', 'old')] },
+    { role: 'tool', tool_call_id: 'old', content: 'kicked Alex' },
+    { role: 'user', content: 'kick Blair too' },
+    { role: 'assistant', tool_calls: [toolCall('kick_member', 'Blair', 'new')] },
+    { role: 'tool', tool_call_id: 'new', content: 'denied: only admins can do that' },
+  ]);
+  assert.equal(response.choices[0].message.content, 'denied: only admins can do that');
+  assert.equal(f.state.requests.length, 0);
+});
+
+test('empty tool receipt reports uncertainty instead of defaulting to done', async () => {
+  const f = await fixture();
+  const { response } = await f.provider.chatCompletion([
+    { role: 'assistant', tool_calls: [toolCall('kick_member', 'Alex')] },
+    { role: 'tool', tool_call_id: 'kick_member', content: '' },
+  ]);
+  assert.match(response.choices[0].message.content, /couldn't confirm/);
+  assert.equal(f.state.requests.length, 0);
+});

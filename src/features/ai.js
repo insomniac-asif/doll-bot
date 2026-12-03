@@ -17,6 +17,7 @@ import { getImageContext } from './ocr.js';
 
 const conversationHistory = new Map();
 const MAX_HISTORY = 20;
+const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed. please check the server before retrying.";
 
 function getHistory(channelId) {
   if (!conversationHistory.has(channelId)) conversationHistory.set(channelId, []);
@@ -142,8 +143,10 @@ export async function chat(message) {
       markActionContext(channelId, userId); // stay on the tool path for follow-ups
       return reply;
     } catch (e) {
-      console.error('[AI] Tool path failed, falling back to chat:', e.message);
-      // Fall through to Mistral chat
+      console.error('[AI] Tool path failed:', e.message);
+      history.push({ role: 'assistant', content: UNCONFIRMED_ACTION });
+      trimHistory(channelId);
+      return UNCONFIRMED_ACTION;
     }
   }
 
@@ -175,7 +178,7 @@ export async function chat(message) {
       return toolReply;
     } catch (e) {
       console.error('[AI] Re-route tool path failed:', e.message);
-      // Fall through to use the chat reply
+      reply = UNCONFIRMED_ACTION;
     }
   }
 
