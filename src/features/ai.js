@@ -18,14 +18,22 @@ import { getImageContext } from './ocr.js';
 const conversationHistory = new Map();
 const MAX_HISTORY = 20;
 const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed. please check the server before retrying.";
+const MODERATION_RESULTS = 'banned|unbanned|kicked|muted|unmuted|timed out|warned|booted|ejected|expelled|removed';
 // Receipt enforcement concerns this server's actions, not factual uses of words
 // such as "made" or "was ejected" in an unrelated answer.
 function isServerActionClaim(reply, guild) {
-  const serverTarget = /\b(server|channel|category|role|embed|panel|invite|message|permissions?|member)\b/i.test(reply);
-  const moderation = /\b(banned|unbanned|kicked|muted|unmuted|timed out|warned|booted|ejected|expelled)\b|\bno\s+longer\s+(?:has|have)\s+access\b/i.test(reply);
+  // Generic relative clauses and sentence-initial descriptions explain a
+  // moderation state. Remove only that predicate, so an appended action claim
+  // still needs a receipt; never exempt the whole answer or user question.
+  reply = reply
+    .replace(new RegExp(`\\b(?:(?:a|any) (?:member|user) (?:who|that) is|(?:members|users) (?:who|that) are) (?:${MODERATION_RESULTS})\\b`, 'gi'), '')
+    .replace(new RegExp(`(^|[.!?]\\s+)(?:${MODERATION_RESULTS}) (?:members|users)(?=\\s+(?:cannot|can|may|must)\\b)`, 'gi'), '$1')
+    .replace(new RegExp(`(^|[.!?]\\s+)being (?:${MODERATION_RESULTS})\\b`, 'gi'), '$1');
+  const serverTarget = /\b(server|guild|channel|category|role|embed|panel|invite|message|permissions?|member)\b/i.test(reply);
+  const moderation = new RegExp(`\\b(?:${MODERATION_RESULTS})\\b|\\bno\\s+longer\\s+(?:has|have)\\s+access\\b`, 'i').test(reply);
   if (responseIndicatesAction(reply) && serverTarget) return true;
   if (!moderation) return false;
-  if (/\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:just\s+)?(?:banned|unbanned|kicked|muted|unmuted|timed out|warned|booted|ejected|expelled)\b/i.test(reply)) return true;
+  if (new RegExp(`\\b(?:i|we)(?:['’]ve|\\s+have)?\\s+(?:just\\s+)?(?:${MODERATION_RESULTS})\\b`, 'i').test(reply)) return true;
   if (serverTarget) return true;
   return [...guild.members.cache.values()].some(member =>
     [member.displayName, member.user?.username].some(name => {
@@ -134,6 +142,9 @@ export async function chat(message) {
   const managementRequest = isManagementRequest(cleaned);
   history.push(userTurn);
   trimHistory(message.channel.id);
+  // Capture this invocation's final user turn before ambient/OCR awaits let
+  // another message append to the shared history and lend us its reply guard.
+  const turnHistory = [...history];
 
   // Ambient context (recent channel messages for room-reading) — also resolved
   let ambient = '';
@@ -163,7 +174,7 @@ export async function chat(message) {
     const replyGuard = setToolReplyGuard(userTurn, managementRequest ? false :
       reply => !impliesAction(reply, message.guild) && !isServerActionClaim(reply, message.guild));
     try {
-      let reply = await executeToolPath(message, fullSystemPrompt, history);
+      let reply = await executeToolPath(message, fullSystemPrompt, turnHistory);
       reply = resolveIds(reply, message.guild);
       if (!replyGuard.noCall) reply = formatToolResult(reply);
       history.push({ role: 'assistant', content: reply });
@@ -186,7 +197,7 @@ export async function chat(message) {
   const chatGuard = `\n\nYOU ARE IN CONVERSATION MODE — you cannot create, delete, edit, assign, post, or change anything from here. If the user asks you to DO something (make/create a channel, role, embed, panel; assign/remove a role; ban/kick/mute; post/announce; set anything up), do NOT claim it's done, ready, created, or going in. Instead say you're on it (e.g. "on it — setting that up now") and nothing else about having done it. Only describe an action as completed if a tool result in this conversation actually confirms it.`;
   const messages = [
     { role: 'system', content: fullSystemPrompt + chatGuard },
-    ...history,
+    ...turnHistory,
   ];
 
   let reply = await callChat(messages);
@@ -198,7 +209,7 @@ export async function chat(message) {
   if (impliesAction(reply, message.guild)) {
     try {
       console.log('[AI] Re-routing to tool path — chat reply implied an action');
-      let toolReply = await executeToolPath(message, fullSystemPrompt, history);
+      let toolReply = await executeToolPath(message, fullSystemPrompt, turnHistory);
       toolReply = formatToolResult(resolveIds(toolReply, message.guild));
       history.push({ role: 'assistant', content: toolReply });
       trimHistory(channelId);

@@ -126,7 +126,7 @@ async function fixture({ moderator = true, featureEnabled = true, kickable = tru
     client: { user: { id: 'offline-bot' } },
     channel: { id: 'offline-channel', messages: { fetch: async () => [] } },
   };
-  return { state, message, provider, chat: () => chat(message) };
+  return { state, message, provider, chat: (input = message) => chat(input) };
 }
 
 test('successful fake kick supports only the exact target and action receipt', async () => {
@@ -348,6 +348,110 @@ test('ordinary answers outside the receipt whitelist reach the user and conversa
         [{ role: 'assistant', content: output }]);
       assert.equal(f.state.requests.length, 2);
       assert.equal(f.state.attempts.length, 0);
+    });
+  }
+});
+
+test('factual Discord moderation explanations remain conversation in either route', async t => {
+  for (const active of [false, true]) {
+    for (const output of [
+      'A member who is banned from a server cannot rejoin.',
+      'Users who are banned from a guild cannot rejoin.',
+      'Banned members cannot rejoin a server.',
+      'Being banned from a server prevents rejoining.',
+    ]) {
+      await t.test(`${active ? 'active action context' : 'ordinary chat'}: ${output}`, async () => {
+        const f = await fixture();
+        if (active) {
+          f.state.responses.push(calls(toolCall('kick_member', 'Alex')));
+          await f.chat();
+        }
+        f.message.content = 'what does banned mean on Discord?';
+        f.state.responses.push(completion(output));
+        assert.equal(await f.chat(), output);
+        assert.equal(f.state.requests.length, active ? 2 : 1);
+        assert.equal(f.state.attempts.length, active ? 1 : 0);
+        assert.equal(f.state.actionMarks.length, active ? 1 : 0);
+
+        f.message.content = 'thanks';
+        f.state.responses.push(completion("you're welcome"));
+        await f.chat();
+        assert.ok(f.state.requests.at(-1).messages.some(message =>
+          message.role === 'assistant' && message.content === output));
+      });
+    }
+  }
+});
+
+test('no-call guild removal claims remain blocked alongside factual explanations', async t => {
+  for (const active of [false, true]) {
+    for (const output of [
+      'Blair has been removed from the guild.',
+      'A member who is banned from a server cannot rejoin. Blair has been removed from the guild.',
+    ]) {
+      await t.test(`${active ? 'active action context' : 'ordinary chat'}: ${output}`, async () => {
+        const f = await fixture();
+        if (active) {
+          f.state.responses.push(calls(toolCall('kick_member', 'Alex')));
+          await f.chat();
+        }
+        f.message.content = 'and Blair?';
+        f.state.responses.push(completion(output));
+        // Ordinary chat may reroute the claim to tools, which must still
+        // refuse it when the second provider response has no executable call.
+        if (!active) f.state.responses.push(completion(output));
+        const reply = await f.chat();
+        assert.match(reply, /haven't performed any action/);
+        assert.doesNotMatch(reply, /Blair|removed|tool result/);
+        assert.equal(f.state.requests.length, 2);
+        assert.equal(f.state.attempts.length, active ? 1 : 0);
+        assert.deepEqual(f.state.performed.map(({ user }) => user), active ? ['Alex'] : []);
+      });
+    }
+  }
+});
+
+test('concurrent turns keep request history and no-call guards bound to their invocation', async t => {
+  for (const content of ['I am still waiting for details.', 'Blair has been removed from the guild.']) {
+    await t.test(content, async () => {
+      const f = await fixture();
+      f.state.responses.push(calls(toolCall('kick_member', 'Alex')));
+      await f.chat();
+
+      let releaseFirst;
+      let signalFirst;
+      const firstEntered = new Promise(resolve => { signalFirst = resolve; });
+      const firstReleased = new Promise(resolve => { releaseFirst = resolve; });
+      f.message.channel.messages.fetch = async ({ before }) => {
+        if (before === 'first-message') {
+          signalFirst();
+          await firstReleased;
+        }
+        return [];
+      };
+      const firstMessage = { ...f.message, id: 'first-message', content: 'kick Blair' };
+      const secondMessage = { ...f.message, id: 'second-message', content: 'thanks' };
+      // Use the same real chat module and channel, with the first turn paused
+      // before it constructs its provider request.
+      const first = f.chat(firstMessage);
+      await firstEntered;
+      f.state.responses.push(completion("you're welcome"));
+      const secondReply = await f.chat(secondMessage);
+      f.state.responses.push(completion(content));
+      releaseFirst();
+      const firstReply = await first;
+
+      assert.match(firstReply, /haven't performed any action/);
+      assert.doesNotMatch(firstReply, /tool result|Blair|waiting/);
+      assert.equal(secondReply, "you're welcome");
+      const request = f.state.requests.at(-1);
+      assert.equal(request.messages.filter(message => message.role === 'user').at(-1).content,
+        'Moderator: kick Blair');
+      assert.ok(!request.messages.some(message => message.content === 'Moderator: thanks'));
+      assert.deepEqual(f.state.performed.map(({ user }) => user), ['Alex']);
+      assert.equal(f.state.requests.length, 3);
+      assert.equal(f.state.attempts.length, 1);
+      assert.equal(f.state.actionMarks.length, 2);
     });
   }
 });
