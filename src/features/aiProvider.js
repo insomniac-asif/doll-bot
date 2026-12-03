@@ -77,12 +77,91 @@ async function callWithRetry(provider, messages, opts) {
   }
 }
 
+function hasDSMLToolCall(text) {
+  // Keep this aligned with toolRouter's DSML fallback. Empty markers and
+  // incomplete invocations must not let unreceipted model prose through.
+  const normalized = (text || '')
+    .replace(/｜/g, '|').replace(/＜/g, '<').replace(/＞/g, '>')
+    .replace(/＝/g, '=').replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
+    .replace(/\|+\s*DSML\s*\|+/gi, '');
+  return /invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/\s*invoke>/i.test(normalized);
+}
+
+const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed.";
+const NO_ACTION = "i haven't performed any action. please clarify the action and target.";
+
+// Action requests require a receipt. The router can admit conversational text
+// using this turn's server context, without restricting it to stock phrases.
+export function guardNoCallReply(content, allowConversation = false) {
+  return typeof content === 'string' && content.trim()
+    && typeof allowConversation === 'function' && allowConversation(content) ? content : NO_ACTION;
+}
+
+// Receipt text can contain member names, parameters, and transport errors.
+// Quote all of it as data, including same-line clauses and the router's
+// single-success shortcut. No punctuation blacklist can separate those fields.
+export function formatToolResult(content) {
+  if (typeof content !== 'string' || !content.trim()) return UNCONFIRMED_ACTION;
+  if (content === NO_ACTION) return content;
+  const prefix = 'tool result (quoted): ';
+  // Both the provider and display boundary format receipts. Canonicalize only
+  // a complete JSON string; a forged delimiter with trailing text stays data.
+  if (content.startsWith(prefix)) {
+    try {
+      const decoded = JSON.parse(content.slice(prefix.length));
+      if (typeof decoded === 'string') content = decoded;
+    } catch { /* quote the entire unstructured result */ }
+  }
+  const quoted = JSON.stringify(content).replace(/[\u007f-\u009f\u2028\u2029`]/g,
+    char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return prefix + quoted;
+}
+
+// The chat router may allow ordinary no-call replies during an action context.
+// Key the guard by the exact user turn, so concurrent requests and later action
+// requests cannot inherit that exception. This metadata never goes on the wire.
+const toolReplyGuards = new WeakMap();
+export function setToolReplyGuard(userTurn, allowConversation) {
+  const guard = { allowConversation, noCall: false };
+  toolReplyGuards.set(userTurn, guard);
+  return guard;
+}
+
 /**
  * Run a chat completion with automatic Mistral→DeepSeek failover.
  * @returns {{ provider: string, response: object }}
  */
 export async function chatCompletion(messages, opts = {}) {
+  // Tool receipts are the evidence for this turn. Relay them directly rather
+  // than letting a synthesis call turn a denial, failure, or pending action
+  // into a success claim (or expand the scope of a successful action).
+  let firstReceipt = messages.length;
+  while (firstReceipt > 0 && messages[firstReceipt - 1].role === 'tool') firstReceipt--;
+  if (firstReceipt < messages.length) {
+    const issuer = messages[firstReceipt - 1];
+    const calls = issuer?.role === 'assistant' && Array.isArray(issuer.tool_calls) ? issuer.tool_calls : [];
+    const receipts = messages.slice(firstReceipt);
+    const issuedIds = new Set(calls.map(call => call?.id));
+    const receiptIds = new Set(receipts.map(receipt => receipt.tool_call_id));
+    // Only a complete, one-to-one result set for the immediately preceding
+    // assistant call batch is evidence. An orphan or stale ID is not a receipt.
+    const linked = calls.length > 0 && calls.length === receipts.length
+      && issuedIds.size === calls.length && receiptIds.size === receipts.length
+      && calls.every(call => typeof call?.id === 'string' && call.id.trim()
+        && call.type === 'function' && typeof call.function?.name === 'string' && call.function.name.trim())
+      && receipts.every(receipt => issuedIds.has(receipt.tool_call_id));
+    const content = linked ? formatToolResult(receipts.map(receipt =>
+      typeof receipt.content === 'string' && receipt.content.trim() ? receipt.content : UNCONFIRMED_ACTION
+    ).join('\n')) : UNCONFIRMED_ACTION;
+    return {
+      provider: 'tool-results',
+      response: { choices: [{ message: { role: 'assistant', content } }] },
+    };
+  }
+
   const { tools = null, maxTokens = 600, temperature = 0.7, json = false } = opts;
+  const userTurn = [...messages].reverse().find(message => message.role === 'user');
+  const guard = toolReplyGuards.get(userTurn);
   const order = PRIMARY === 'deepseek' ? ['deepseek', 'mistral'] : ['mistral', 'deepseek'];
 
   let lastErr;
@@ -91,6 +170,13 @@ export async function chatCompletion(messages, opts = {}) {
     if (!PROVIDERS[provider].key()) continue; // skip unconfigured provider
     try {
       const response = await callWithRetry(provider, messages, { tools, maxTokens, temperature, json });
+      const message = response.choices?.[0]?.message;
+      if (tools?.length && message && !message.tool_calls?.length && !hasDSMLToolCall(message.content)) {
+        // The router returns no-call text directly. With no executable call,
+        // there can be no action receipt, regardless of the model's wording.
+        message.content = guardNoCallReply(message.content, guard?.allowConversation);
+        if (guard) guard.noCall = true;
+      }
       usage[provider]++;
       const u = response.usage;
       if (u) {
