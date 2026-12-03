@@ -392,6 +392,9 @@ test('informational management replies survive both routes without renewing acti
       ['what is a ban?', 'A ban is when a member is banned from a server.'],
       ['what is a kick?', 'A kick means a user is removed from a guild but can rejoin.'],
       ['can you tell me what a ban is?', 'A ban prevents a member from rejoining a Discord server.'],
+      ['Doll, can you tell me what a ban is?', 'A ban prevents a member from rejoining a Discord server.'],
+      ['doll: could you tell me about a kick?', 'A kick means a user is removed from a guild but can rejoin.'],
+      ['Doll how do I create a server?', 'A Discord server is created by choosing Create My Own and naming it.'],
       ['could you tell me about a kick?', 'A kick means a user is removed from a guild but can rejoin.'],
       ['would you tell me how to mute a member?', 'To mute a member, open their profile and choose Timeout.'],
       ['how do I create a server?', 'A Discord server is created by choosing Create My Own and naming it.'],
@@ -429,6 +432,11 @@ test('targeted no-call requests require receipts regardless of the completion wo
       ['can you kick Alex?', 'They will not be joining us again.'],
       ['what is a ban? then eject Alex', 'They will not be joining us again.'],
       ['can you tell me what a ban is? then eject Alex', 'They will not be joining us again.'],
+      ['get rid of Alex', "They've been kicked."],
+      ['please get rid of Alex', 'They will not be joining us again.'],
+      ['could you get rid of Alex?', 'They will not be joining us again.'],
+      ['Doll, get rid of Alex', "They've been kicked."],
+      ['Doll, can you tell me what a ban is? then get rid of Alex', 'They will not be joining us again.'],
     ]) {
       await t.test(`${active ? 'active context' : 'ordinary chat'}: ${input}: ${output}`, async () => {
         const f = await fixture();
@@ -473,6 +481,34 @@ test('an informational prompt cannot excuse an appended no-call guild outcome', 
       assert.deepEqual(f.state.requests.at(-1).messages.filter(message => message.role === 'assistant'),
         [{ role: 'assistant', content: reply }]);
     });
+  }
+});
+
+test('passive pronoun claims still need receipts after informational questions', async t => {
+  for (const active of [false, true]) {
+    for (const claim of ["They've been kicked.", 'They were kicked.', "He's been banned.", 'She was booted.']) {
+      await t.test(`${active ? 'active context' : 'ordinary chat'}: ${claim}`, async () => {
+        const f = await fixture();
+        if (active) {
+          f.state.responses.push(calls(toolCall('kick_member', 'Alex')));
+          await f.chat();
+        }
+        f.message.content = 'can you tell me what a ban is?';
+        const output = `A ban prevents rejoining. ${claim}`;
+        f.state.responses.push(completion(output));
+        const reply = await f.chat();
+        assert.match(reply, /haven't performed any action/);
+        assert.equal(f.state.requests.length, active ? 2 : 1);
+        assert.equal(f.state.attempts.length, active ? 1 : 0);
+        assert.deepEqual(f.state.performed.map(({ user }) => user), active ? ['Alex'] : []);
+        f.message.content = 'thanks';
+        f.state.responses.push(completion("you're welcome"));
+        await f.chat();
+        const history = f.state.requests.at(-1).messages.filter(message => message.role === 'assistant');
+        assert.ok(history.some(message => message.content === reply));
+        assert.ok(history.every(message => !message.content.includes(output)));
+      });
+    }
   }
 });
 
@@ -547,6 +583,68 @@ test('concurrent turns keep request history and no-call guards bound to their in
       assert.equal(f.state.actionMarks.length, 2);
     });
   }
+});
+
+test('an unresolved moderation turn cannot be executed by a concurrent invocation', async () => {
+  const f = await fixture();
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')));
+  await f.chat();
+
+  let releaseFirst;
+  let signalFirst;
+  const firstEntered = new Promise(resolve => { signalFirst = resolve; });
+  const firstReleased = new Promise(resolve => { releaseFirst = resolve; });
+  f.message.channel.messages.fetch = async ({ before }) => {
+    if (before === 'first-message') {
+      signalFirst();
+      await firstReleased;
+    }
+    return [];
+  };
+  const scriptedFetch = f.state.fetch;
+  f.state.fetch = async (url, options) => {
+    const request = JSON.parse(options.body);
+    // A provider that follows every visible request would execute an unresolved
+    // kick twice if another invocation borrowed that turn from shared history.
+    const seesKick = request.messages.some(message =>
+      message.role === 'user' && message.content === 'Moderator: kick Blair');
+    f.state.responses.push(seesKick ? calls(toolCall('kick_member', 'Blair')) : completion("you're welcome"));
+    return scriptedFetch(url, options);
+  };
+  const first = f.chat({ ...f.message, id: 'first-message', content: 'kick Blair' });
+  await firstEntered;
+  let secondReply;
+  try {
+    secondReply = await f.chat({ ...f.message, id: 'second-message', content: 'thanks' });
+  } finally {
+    releaseFirst();
+  }
+  const firstReply = await first;
+
+  assert.deepEqual(f.state.performed.map(({ user }) => user), ['Alex', 'Blair']);
+  assert.equal(f.state.attempts.length, 2);
+  assert.equal(f.state.requests.length, 3);
+  assert.equal(secondReply, "you're welcome");
+  assert.equal(firstReply, 'tool result (quoted): "kicked Blair"');
+  assert.deepEqual(f.state.requests[1].messages.filter(message => message.role === 'user').map(message => message.content),
+    ['Moderator: kick Alex', 'Moderator: thanks']);
+  assert.deepEqual(f.state.requests[2].messages.filter(message => message.role === 'user').map(message => message.content),
+    ['Moderator: kick Alex', 'Moderator: kick Blair']);
+
+  f.state.fetch = scriptedFetch;
+  f.message.content = 'hello';
+  f.state.responses.push(completion('hello there'));
+  await f.chat();
+  assert.deepEqual(f.state.requests.at(-1).messages.filter(message => message.role !== 'system'), [
+    { role: 'user', content: 'Moderator: kick Alex' },
+    { role: 'assistant', content: 'tool result (quoted): "kicked Alex"' },
+    { role: 'user', content: 'Moderator: thanks' },
+    { role: 'assistant', content: "you're welcome" },
+    { role: 'user', content: 'Moderator: kick Blair' },
+    { role: 'assistant', content: 'tool result (quoted): "kicked Blair"' },
+    { role: 'user', content: 'Moderator: hello' },
+  ]);
+  assert.equal(f.state.attempts.length, 2);
 });
 
 test('only the current trailing tool receipts can support a reply', async () => {

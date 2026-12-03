@@ -34,7 +34,7 @@ function isTargetedRequest(text, guild) {
       [member.displayName, member.user?.username].some(name => {
         if (!name) return false;
         const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return new RegExp(`^[a-z]+\\s+@?${escaped}(?=$|\\W)`, 'i').test(directive);
+        return new RegExp(`^(?:[a-z]+|get\\s+rid\\s+of)\\s+@?${escaped}(?=$|\\W)`, 'i').test(directive);
       }));
   });
 }
@@ -55,6 +55,7 @@ function isServerActionClaim(reply, guild) {
   if (responseIndicatesAction(reply) && serverTarget) return true;
   if (!moderation) return false;
   if (new RegExp(`\\b(?:i|we)(?:['’]ve|\\s+have)?\\s+(?:just\\s+)?(?:${MODERATION_RESULTS})\\b`, 'i').test(reply)) return true;
+  if (new RegExp(`\\b(?:they|he|she|it|you)(?:['’](?:ve|s|re)|\\s+(?:have|has|had|are|were|was|is))(?:\\s+(?:just|already))?\\s+(?:been\\s+)?(?:${MODERATION_RESULTS})\\b`, 'i').test(reply)) return true;
   if (serverTarget) return true;
   return [...guild.members.cache.values()].some(member =>
     [member.displayName, member.user?.username].some(name => {
@@ -160,14 +161,18 @@ export async function chat(message) {
   const cleaned = resolveIds(message.content.replace(botMention, '').trim(), message.guild);
   const speaker = message.member?.displayName || message.author.username;
   const userTurn = { role: 'user', content: `${speaker}: ${cleaned}` };
-  const managementRequest = isManagementRequest(cleaned);
-  const actionRequest = (managementRequest && !isInformationalRequest(cleaned))
-    || isTargetedRequest(cleaned, message.guild);
-  history.push(userTurn);
-  trimHistory(message.channel.id);
-  // Capture this invocation's final user turn before ambient/OCR awaits let
-  // another message append to the shared history and lend us its reply guard.
-  const turnHistory = [...history];
+  const requestText = cleaned.replace(/^doll\b[\s,:-]*/i, '');
+  const managementRequest = isManagementRequest(requestText);
+  const actionRequest = (managementRequest && !isInformationalRequest(requestText))
+    || isTargetedRequest(requestText, message.guild);
+  // Only completed exchanges belong in shared history. An unresolved request
+  // must stay private to its invocation so a concurrent turn cannot execute it.
+  const turnHistory = [...history, userTurn];
+  const rememberReply = reply => {
+    history.push(userTurn, { role: 'assistant', content: reply });
+    trimHistory(message.channel.id);
+    return reply;
+  };
 
   // Ambient context (recent channel messages for room-reading) — also resolved
   let ambient = '';
@@ -200,15 +205,11 @@ export async function chat(message) {
       let reply = await executeToolPath(message, fullSystemPrompt, turnHistory);
       reply = resolveIds(reply, message.guild);
       if (!replyGuard.noCall) reply = formatToolResult(reply);
-      history.push({ role: 'assistant', content: reply });
-      trimHistory(channelId);
       if (actionRequest || !replyGuard.noCall) markActionContext(channelId, userId);
-      return reply;
+      return rememberReply(reply);
     } catch (e) {
       console.error('[AI] Tool path failed:', e.message);
-      history.push({ role: 'assistant', content: UNCONFIRMED_ACTION });
-      trimHistory(channelId);
-      return UNCONFIRMED_ACTION;
+      return rememberReply(UNCONFIRMED_ACTION);
     }
   }
 
@@ -225,7 +226,7 @@ export async function chat(message) {
 
   let reply = await callChat(messages);
   reply = stripDSML(reply);
-  if (!reply) return 'i\'m having trouble connecting to my brain right now. try again in a sec.';
+  if (!reply) return rememberReply('i\'m having trouble connecting to my brain right now. try again in a sec.');
 
   // If the reply implies an action ("on it" / "i'll handle that" / completion
   // claims), re-route to the tools so she ACTUALLY does it instead of just saying so.
@@ -234,10 +235,8 @@ export async function chat(message) {
       console.log('[AI] Re-routing to tool path — chat reply implied an action');
       let toolReply = await executeToolPath(message, fullSystemPrompt, turnHistory);
       toolReply = formatToolResult(resolveIds(toolReply, message.guild));
-      history.push({ role: 'assistant', content: toolReply });
-      trimHistory(channelId);
       markActionContext(channelId, userId);
-      return toolReply;
+      return rememberReply(toolReply);
     } catch (e) {
       console.error('[AI] Re-route tool path failed:', e.message);
       reply = UNCONFIRMED_ACTION;
@@ -247,9 +246,7 @@ export async function chat(message) {
   }
 
   reply = resolveIds(reply, message.guild);
-  history.push({ role: 'assistant', content: reply });
-  trimHistory(channelId);
-  return reply;
+  return rememberReply(reply);
 }
 
 // ── Response gating ──────────────────────────────────────────────────────
