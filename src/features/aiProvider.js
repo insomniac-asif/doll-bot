@@ -88,24 +88,51 @@ function hasDSMLToolCall(text) {
 }
 
 const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed.";
+const NO_ACTION = "i haven't performed any action. please clarify the action and target.";
+
+// A phrase blacklist cannot establish that arbitrary prose makes no action
+// claim. Only bounded greetings, refusals, and target questions may bypass a
+// receipt; unfamiliar no-call prose fails closed instead of guessing its intent.
+const SAFE_NO_CALL_REPLIES = [
+  /^(?:hello|hi|hey)(?: there| again)?[.!]?$/i,
+  /^(?:you(?:'re| are) welcome|no problem|thanks|thank you|nothing else)[.!]?$/i,
+  /^i (?:(?:can't|cannot) do that|(?:don't|do not) know)[.!]?$/i,
+  /^(?:which|what) (?:member|channel|role|action|target)(?: (?:should i|do you want me to) (?:kick|ban|mute|warn|remove|use))?\?$/i,
+];
+function isSafeNoCallReply(content) {
+  return typeof content === 'string' && SAFE_NO_CALL_REPLIES.some(pattern => pattern.test(content.trim()));
+}
+
+export function guardNoCallReply(content, allowConversation = false) {
+  return allowConversation && isSafeNoCallReply(content) ? content : NO_ACTION;
+}
 
 // Receipt text can contain member names, parameters, and transport errors.
-// Keep embedded lines/markup quoted as data, including on the router's
-// single-success shortcut, rather than presenting them as separate claims.
+// Quote all of it as data, including same-line clauses and the router's
+// single-success shortcut. No punctuation blacklist can separate those fields.
 export function formatToolResult(content) {
   if (typeof content !== 'string' || !content.trim()) return UNCONFIRMED_ACTION;
-  if (!/[\u0000-\u001f\u007f-\u009f\u2028\u2029`]/.test(content)) return content;
+  if (content === NO_ACTION || isSafeNoCallReply(content)) return content;
+  const prefix = 'tool result (quoted): ';
+  // Both the provider and display boundary format receipts. Canonicalize only
+  // a complete JSON string; a forged delimiter with trailing text stays data.
+  if (content.startsWith(prefix)) {
+    try {
+      const decoded = JSON.parse(content.slice(prefix.length));
+      if (typeof decoded === 'string') content = decoded;
+    } catch { /* quote the entire unstructured result */ }
+  }
   const quoted = JSON.stringify(content).replace(/[\u007f-\u009f\u2028\u2029`]/g,
     char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
-  return `tool result (quoted): ${quoted}`;
+  return prefix + quoted;
 }
 
 // The chat router may allow ordinary no-call replies during an action context.
 // Key the guard by the exact user turn, so concurrent requests and later action
 // requests cannot inherit that exception. This metadata never goes on the wire.
 const toolReplyGuards = new WeakMap();
-export function setToolReplyGuard(userTurn, requiresReceipt) {
-  toolReplyGuards.set(userTurn, requiresReceipt);
+export function setToolReplyGuard(userTurn, allowConversation) {
+  toolReplyGuards.set(userTurn, allowConversation);
 }
 
 /**
@@ -142,7 +169,7 @@ export async function chatCompletion(messages, opts = {}) {
 
   const { tools = null, maxTokens = 600, temperature = 0.7, json = false } = opts;
   const userTurn = [...messages].reverse().find(message => message.role === 'user');
-  const requiresReceipt = toolReplyGuards.get(userTurn);
+  const allowConversation = toolReplyGuards.get(userTurn) === true;
   const order = PRIMARY === 'deepseek' ? ['deepseek', 'mistral'] : ['mistral', 'deepseek'];
 
   let lastErr;
@@ -152,11 +179,10 @@ export async function chatCompletion(messages, opts = {}) {
     try {
       const response = await callWithRetry(provider, messages, { tools, maxTokens, temperature, json });
       const message = response.choices?.[0]?.message;
-      if (tools?.length && message && !message.tool_calls?.length && !hasDSMLToolCall(message.content)
-        && (!requiresReceipt || requiresReceipt(message.content))) {
+      if (tools?.length && message && !message.tool_calls?.length && !hasDSMLToolCall(message.content)) {
         // The router returns no-call text directly. With no executable call,
         // there can be no action receipt, regardless of the model's wording.
-        message.content = "i haven't performed any action. please clarify the action and target.";
+        message.content = guardNoCallReply(message.content, allowConversation);
       }
       usage[provider]++;
       const u = response.usage;

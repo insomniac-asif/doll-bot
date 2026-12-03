@@ -11,7 +11,7 @@ import { getMemory, getGuildMemory } from './memory.js';
 import { isManagementRequest, responseIndicatesAction, executeToolPath, stripDSML } from './toolRouter.js';
 import { getFaqContext } from './faq.js';
 import { isEnabled } from './featureToggle.js';
-import { chatText, formatToolResult, setToolReplyGuard } from './aiProvider.js';
+import { chatText, formatToolResult, guardNoCallReply, setToolReplyGuard } from './aiProvider.js';
 import { getVaultContext } from './vault.js';
 import { getImageContext } from './ocr.js';
 
@@ -137,7 +137,7 @@ export async function chat(message) {
   // "name the channel roles" → "now the embed") on the tool path so Doll
   // actually does each step instead of the chat model claiming she did.
   if (managementRequest || isActionContext(channelId, userId)) {
-    if (!managementRequest) setToolReplyGuard(userTurn, responseIndicatesAction);
+    if (!managementRequest) setToolReplyGuard(userTurn, true);
     try {
       let reply = await executeToolPath(message, fullSystemPrompt, history);
       reply = formatToolResult(resolveIds(reply, message.guild));
@@ -183,6 +183,8 @@ export async function chat(message) {
       console.error('[AI] Re-route tool path failed:', e.message);
       reply = UNCONFIRMED_ACTION;
     }
+  } else {
+    reply = guardNoCallReply(reply, true);
   }
 
   reply = resolveIds(reply, message.guild);
