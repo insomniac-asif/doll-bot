@@ -11,12 +11,20 @@ import { getMemory, getGuildMemory } from './memory.js';
 import { isManagementRequest, responseIndicatesAction, executeToolPath, stripDSML } from './toolRouter.js';
 import { getFaqContext } from './faq.js';
 import { isEnabled } from './featureToggle.js';
-import { chatText } from './aiProvider.js';
+import { chatText, formatToolResult, guardNoCallReply, setToolReplyGuard } from './aiProvider.js';
 import { getVaultContext } from './vault.js';
 import { getImageContext } from './ocr.js';
 
 const conversationHistory = new Map();
 const MAX_HISTORY = 20;
+const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed. please check the server before retrying.";
+// Cover moderation completion claims missed by the router's action detector.
+// Ordinary conversation does not need an action receipt or a reply whitelist.
+const UNRECEIPTED_MODERATION_CLAIMS = [
+  /\b(?:(?:has|have)\s+been|was|were)\s+(?:ejected|expelled)\b/i,
+  /\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:ejected|expelled)\b/i,
+  /\bno\s+longer\s+(?:has|have)\s+access\b/i,
+];
 
 function getHistory(channelId) {
   if (!conversationHistory.has(channelId)) conversationHistory.set(channelId, []);
@@ -106,7 +114,9 @@ export async function chat(message) {
   const botMention = new RegExp(`<@!?${message.client.user.id}>`, 'g');
   const cleaned = resolveIds(message.content.replace(botMention, '').trim(), message.guild);
   const speaker = message.member?.displayName || message.author.username;
-  history.push({ role: 'user', content: `${speaker}: ${cleaned}` });
+  const userTurn = { role: 'user', content: `${speaker}: ${cleaned}` };
+  const managementRequest = isManagementRequest(cleaned);
+  history.push(userTurn);
   trimHistory(message.channel.id);
 
   // Ambient context (recent channel messages for room-reading) — also resolved
@@ -133,17 +143,20 @@ export async function chat(message) {
   // The action-context check keeps multi-step setups (e.g. "make roles" →
   // "name the channel roles" → "now the embed") on the tool path so Doll
   // actually does each step instead of the chat model claiming she did.
-  if (isManagementRequest(cleaned) || isActionContext(channelId, userId)) {
+  if (managementRequest || isActionContext(channelId, userId)) {
+    if (!managementRequest) setToolReplyGuard(userTurn, true);
     try {
       let reply = await executeToolPath(message, fullSystemPrompt, history);
-      reply = resolveIds(reply, message.guild);
+      reply = formatToolResult(resolveIds(reply, message.guild));
       history.push({ role: 'assistant', content: reply });
       trimHistory(channelId);
       markActionContext(channelId, userId); // stay on the tool path for follow-ups
       return reply;
     } catch (e) {
-      console.error('[AI] Tool path failed, falling back to chat:', e.message);
-      // Fall through to Mistral chat
+      console.error('[AI] Tool path failed:', e.message);
+      history.push({ role: 'assistant', content: UNCONFIRMED_ACTION });
+      trimHistory(channelId);
+      return UNCONFIRMED_ACTION;
     }
   }
 
@@ -168,15 +181,17 @@ export async function chat(message) {
     try {
       console.log('[AI] Re-routing to tool path — chat reply implied an action');
       let toolReply = await executeToolPath(message, fullSystemPrompt, history);
-      toolReply = resolveIds(toolReply, message.guild);
+      toolReply = formatToolResult(resolveIds(toolReply, message.guild));
       history.push({ role: 'assistant', content: toolReply });
       trimHistory(channelId);
       markActionContext(channelId, userId);
       return toolReply;
     } catch (e) {
       console.error('[AI] Re-route tool path failed:', e.message);
-      // Fall through to use the chat reply
+      reply = UNCONFIRMED_ACTION;
     }
+  } else if (UNRECEIPTED_MODERATION_CLAIMS.some(pattern => pattern.test(reply))) {
+    reply = guardNoCallReply(reply);
   }
 
   reply = resolveIds(reply, message.guild);
