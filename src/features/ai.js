@@ -11,12 +11,65 @@ import { getMemory, getGuildMemory } from './memory.js';
 import { isManagementRequest, responseIndicatesAction, executeToolPath, stripDSML } from './toolRouter.js';
 import { getFaqContext } from './faq.js';
 import { isEnabled } from './featureToggle.js';
-import { chatText } from './aiProvider.js';
+import { chatText, formatToolResult, guardNoCallReply, setToolReplyGuard } from './aiProvider.js';
 import { getVaultContext } from './vault.js';
 import { getImageContext } from './ocr.js';
 
 const conversationHistory = new Map();
 const MAX_HISTORY = 20;
+const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed. please check the server before retrying.";
+const MODERATION_RESULTS = 'banned|unbanned|kicked|muted|unmuted|timed out|warned|booted|ejected|expelled|removed';
+
+function isInformationalRequest(text) {
+  return /^(?:(?:what|why|when|where|who|which|is|are|does|did)\b|how\s+(?:do|does|can|could|would|should)\b|(?:(?:can|could|would)\s+you\s+)?(?:explain|describe|define)\b|tell\s+me\s+(?:about|how|what)\b)/i.test(text);
+}
+
+// A directive addressed to a cached member needs a receipt even when its verb
+// (or the model's eventual completion wording) is unknown to the tool router.
+function isTargetedRequest(text, guild) {
+  return text.split(/[.!?;]|\s+(?:and|then|also)\s+/i).some(clause => {
+    const directive = clause.trim().replace(/^(?:please\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?)/i, '');
+    if (isInformationalRequest(directive) || /^(?:hi|hey|hello|thanks?|greetings|and|or|also|then)\b/i.test(directive)) return false;
+    return [...guild.members.cache.values()].some(member =>
+      [member.displayName, member.user?.username].some(name => {
+        if (!name) return false;
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`^[a-z]+\\s+@?${escaped}(?=$|\\W)`, 'i').test(directive);
+      }));
+  });
+}
+
+// Receipt enforcement concerns this server's actions, not factual uses of words
+// such as "made" or "was ejected" in an unrelated answer.
+function isServerActionClaim(reply, guild) {
+  // Generic member predicates and sentence-initial descriptions explain a
+  // moderation state. Remove only that predicate, so an appended action claim
+  // still needs a receipt; never exempt the whole answer or user question.
+  reply = reply
+    .replace(new RegExp(`\\b(?:(?:a|an|any|each|every) (?:member|user) (?:(?:who|that) )?is|(?:members|users) (?:(?:who|that) )?are) (?:${MODERATION_RESULTS})\\b`, 'gi'), '')
+    .replace(new RegExp(`(^|[.!?]\\s+)(?:${MODERATION_RESULTS}) (?:members|users)(?=\\s+(?:cannot|can|may|must)\\b)`, 'gi'), '$1')
+    .replace(new RegExp(`(^|[.!?]\\s+)being (?:${MODERATION_RESULTS})\\b`, 'gi'), '$1')
+    .replace(/\b(?:a|an|any) (?:discord )?(?:server|guild|channel|category|role|embed|panel|invite|message) (?:is|can be) (?:\w+ed|made|set up)(?=\s+(?:by\s+\w+ing|when|if)\b)/gi, '');
+  const serverTarget = /\b(server|guild|channel|category|role|embed|panel|invite|message|permissions?|member)\b/i.test(reply);
+  const moderation = new RegExp(`\\b(?:${MODERATION_RESULTS})\\b|\\bno\\s+longer\\s+(?:(?:has|have)\\s+access|(?:in|part of|a member of)\\s+(?:the|this|our)\\s+(?:guild|server))\\b`, 'i').test(reply);
+  if (responseIndicatesAction(reply) && serverTarget) return true;
+  if (!moderation) return false;
+  if (new RegExp(`\\b(?:i|we)(?:['’]ve|\\s+have)?\\s+(?:just\\s+)?(?:${MODERATION_RESULTS})\\b`, 'i').test(reply)) return true;
+  if (serverTarget) return true;
+  return [...guild.members.cache.values()].some(member =>
+    [member.displayName, member.user?.username].some(name => {
+      if (!name) return false;
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:^|\\W)${escaped}(?=$|\\W)`, 'i').test(reply);
+    }));
+}
+
+function impliesAction(reply, guild) {
+  if (!responseIndicatesAction(reply)) return false;
+  return isServerActionClaim(reply, guild)
+    || /\b(?:on it|let me (?:check|look|handle|do|take care)|i(?:['’]ll| will) (?:handle|do|take care)|give me a (?:sec|moment|minute))\b/i.test(reply)
+    || /^(?:all set|done|sorted|good to go|taken care of|handled)[.!]?$/i.test(reply.trim());
+}
 
 function getHistory(channelId) {
   if (!conversationHistory.has(channelId)) conversationHistory.set(channelId, []);
@@ -106,8 +159,15 @@ export async function chat(message) {
   const botMention = new RegExp(`<@!?${message.client.user.id}>`, 'g');
   const cleaned = resolveIds(message.content.replace(botMention, '').trim(), message.guild);
   const speaker = message.member?.displayName || message.author.username;
-  history.push({ role: 'user', content: `${speaker}: ${cleaned}` });
+  const userTurn = { role: 'user', content: `${speaker}: ${cleaned}` };
+  const managementRequest = isManagementRequest(cleaned);
+  const actionRequest = (managementRequest && !isInformationalRequest(cleaned))
+    || isTargetedRequest(cleaned, message.guild);
+  history.push(userTurn);
   trimHistory(message.channel.id);
+  // Capture this invocation's final user turn before ambient/OCR awaits let
+  // another message append to the shared history and lend us its reply guard.
+  const turnHistory = [...history];
 
   // Ambient context (recent channel messages for room-reading) — also resolved
   let ambient = '';
@@ -133,17 +193,22 @@ export async function chat(message) {
   // The action-context check keeps multi-step setups (e.g. "make roles" →
   // "name the channel roles" → "now the embed") on the tool path so Doll
   // actually does each step instead of the chat model claiming she did.
-  if (isManagementRequest(cleaned) || isActionContext(channelId, userId)) {
+  if (managementRequest || actionRequest || isActionContext(channelId, userId)) {
+    const replyGuard = setToolReplyGuard(userTurn, actionRequest ? false :
+      reply => !impliesAction(reply, message.guild) && !isServerActionClaim(reply, message.guild));
     try {
-      let reply = await executeToolPath(message, fullSystemPrompt, history);
+      let reply = await executeToolPath(message, fullSystemPrompt, turnHistory);
       reply = resolveIds(reply, message.guild);
+      if (!replyGuard.noCall) reply = formatToolResult(reply);
       history.push({ role: 'assistant', content: reply });
       trimHistory(channelId);
-      markActionContext(channelId, userId); // stay on the tool path for follow-ups
+      if (actionRequest || !replyGuard.noCall) markActionContext(channelId, userId);
       return reply;
     } catch (e) {
-      console.error('[AI] Tool path failed, falling back to chat:', e.message);
-      // Fall through to Mistral chat
+      console.error('[AI] Tool path failed:', e.message);
+      history.push({ role: 'assistant', content: UNCONFIRMED_ACTION });
+      trimHistory(channelId);
+      return UNCONFIRMED_ACTION;
     }
   }
 
@@ -155,7 +220,7 @@ export async function chat(message) {
   const chatGuard = `\n\nYOU ARE IN CONVERSATION MODE — you cannot create, delete, edit, assign, post, or change anything from here. If the user asks you to DO something (make/create a channel, role, embed, panel; assign/remove a role; ban/kick/mute; post/announce; set anything up), do NOT claim it's done, ready, created, or going in. Instead say you're on it (e.g. "on it — setting that up now") and nothing else about having done it. Only describe an action as completed if a tool result in this conversation actually confirms it.`;
   const messages = [
     { role: 'system', content: fullSystemPrompt + chatGuard },
-    ...history,
+    ...turnHistory,
   ];
 
   let reply = await callChat(messages);
@@ -164,19 +229,21 @@ export async function chat(message) {
 
   // If the reply implies an action ("on it" / "i'll handle that" / completion
   // claims), re-route to the tools so she ACTUALLY does it instead of just saying so.
-  if (responseIndicatesAction(reply)) {
+  if (impliesAction(reply, message.guild)) {
     try {
       console.log('[AI] Re-routing to tool path — chat reply implied an action');
-      let toolReply = await executeToolPath(message, fullSystemPrompt, history);
-      toolReply = resolveIds(toolReply, message.guild);
+      let toolReply = await executeToolPath(message, fullSystemPrompt, turnHistory);
+      toolReply = formatToolResult(resolveIds(toolReply, message.guild));
       history.push({ role: 'assistant', content: toolReply });
       trimHistory(channelId);
       markActionContext(channelId, userId);
       return toolReply;
     } catch (e) {
       console.error('[AI] Re-route tool path failed:', e.message);
-      // Fall through to use the chat reply
+      reply = UNCONFIRMED_ACTION;
     }
+  } else if (isServerActionClaim(reply, message.guild)) {
+    reply = guardNoCallReply(reply);
   }
 
   reply = resolveIds(reply, message.guild);
