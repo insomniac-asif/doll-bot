@@ -216,6 +216,73 @@ test('management tool-path outage returns uncertainty without a second attempt',
   assert.equal(f.state.actionMarks.length, 0);
 });
 
+test('management replies without a tool call cannot claim any completed action', async t => {
+  for (const response of [
+    completion('kicked Alex'),
+    { ...completion('banned Alex and Blair'), tool_calls: [] },
+    completion('Alex has been ejected from the server.'),
+    completion('<tool_calls></tool_calls> done.'),
+    completion('<invoke name="kick_member">kicked Alex'),
+  ]) {
+    await t.test(response.content, async () => {
+      const f = await fixture();
+      f.state.responses.push(response);
+      const reply = await f.chat();
+      assert.match(reply, /haven't performed any action/);
+      assert.doesNotMatch(reply, /kicked|banned|ejected|done/);
+      assert.equal(f.state.attempts.length, 0);
+      assert.equal(f.state.performed.length, 0);
+      assert.equal(f.state.logs.length, 0);
+      assert.equal(f.state.requests.length, 1);
+    });
+  }
+});
+
+test('chat reroute without a tool call discards both fabricated claims from history', async () => {
+  const f = await fixture();
+  f.message.content = 'please help with Alex';
+  f.state.responses.push(completion('on it'), completion('kicked Alex'));
+  const reply = await f.chat();
+  assert.match(reply, /haven't performed any action/);
+  assert.equal(f.state.requests.length, 2);
+  assert.equal(f.state.attempts.length, 0);
+  f.message.content = 'what happened?';
+  f.state.responses.push(completion('nothing else'));
+  await f.chat();
+  const history = f.state.requests.at(-1).messages.filter(message => message.role === 'assistant');
+  assert.deepEqual(history, [{ role: 'assistant', content: reply }]);
+});
+
+test('a previous successful receipt cannot support a later no-call claim', async () => {
+  const f = await fixture();
+  f.state.responses.push(calls(toolCall('kick_member', 'Alex')));
+  assert.equal(await f.chat(), 'kicked Alex');
+  f.message.content = 'kick Blair too';
+  f.state.responses.push(completion('kicked Blair'));
+  const reply = await f.chat();
+  assert.match(reply, /haven't performed any action/);
+  assert.deepEqual(f.state.performed.map(({ user }) => user), ['Alex']);
+  assert.equal(f.state.requests.length, 2);
+});
+
+test('DSML tool calls still require actual success or denial receipts', async t => {
+  const dsml = '<invoke name="kick_member"><parameter name="user">Alex</parameter></invoke>';
+  for (const content of [dsml, dsml.replaceAll('<', '<｜DSML｜')]) {
+    for (const moderator of [true, false]) {
+      await t.test(`${moderator ? 'success' : 'denial'}: ${content}`, async () => {
+        const f = await fixture({ moderator });
+        f.state.responses.push(completion(content));
+        assert.equal(await f.chat(), moderator
+          ? 'kicked Alex'
+          : 'denied: you need a mod role or admin permission for that');
+        assert.equal(f.state.attempts.length, moderator ? 1 : 0);
+        assert.equal(f.state.performed.length, moderator ? 1 : 0);
+        assert.equal(f.state.requests.length, 1);
+      });
+    }
+  }
+});
+
 test('failed chat reroute discards the fabricated claim, including from history', async () => {
   const f = await fixture();
   f.message.content = 'please help with Alex';

@@ -77,6 +77,16 @@ async function callWithRetry(provider, messages, opts) {
   }
 }
 
+function hasDSMLToolCall(text) {
+  // Keep this aligned with toolRouter's DSML fallback. Empty markers and
+  // incomplete invocations must not let unreceipted model prose through.
+  const normalized = (text || '')
+    .replace(/｜/g, '|').replace(/＜/g, '<').replace(/＞/g, '>')
+    .replace(/＝/g, '=').replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
+    .replace(/\|+\s*DSML\s*\|+/gi, '');
+  return /invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/\s*invoke>/i.test(normalized);
+}
+
 /**
  * Run a chat completion with automatic Mistral→DeepSeek failover.
  * @returns {{ provider: string, response: object }}
@@ -108,6 +118,12 @@ export async function chatCompletion(messages, opts = {}) {
     if (!PROVIDERS[provider].key()) continue; // skip unconfigured provider
     try {
       const response = await callWithRetry(provider, messages, { tools, maxTokens, temperature, json });
+      const message = response.choices?.[0]?.message;
+      if (tools && message && !message.tool_calls?.length && !hasDSMLToolCall(message.content)) {
+        // The router returns no-call text directly. With no executable call,
+        // there can be no action receipt, regardless of the model's wording.
+        message.content = "i haven't performed any action. please clarify the action and target.";
+      }
       usage[provider]++;
       const u = response.usage;
       if (u) {
