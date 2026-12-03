@@ -87,6 +87,27 @@ function hasDSMLToolCall(text) {
   return /invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/\s*invoke>/i.test(normalized);
 }
 
+const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed.";
+
+// Receipt text can contain member names, parameters, and transport errors.
+// Keep embedded lines/markup quoted as data, including on the router's
+// single-success shortcut, rather than presenting them as separate claims.
+export function formatToolResult(content) {
+  if (typeof content !== 'string' || !content.trim()) return UNCONFIRMED_ACTION;
+  if (!/[\u0000-\u001f\u007f-\u009f\u2028\u2029`]/.test(content)) return content;
+  const quoted = JSON.stringify(content).replace(/[\u007f-\u009f\u2028\u2029`]/g,
+    char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return `tool result (quoted): ${quoted}`;
+}
+
+// The chat router may allow ordinary no-call replies during an action context.
+// Key the guard by the exact user turn, so concurrent requests and later action
+// requests cannot inherit that exception. This metadata never goes on the wire.
+const toolReplyGuards = new WeakMap();
+export function setToolReplyGuard(userTurn, requiresReceipt) {
+  toolReplyGuards.set(userTurn, requiresReceipt);
+}
+
 /**
  * Run a chat completion with automatic Mistral→DeepSeek failover.
  * @returns {{ provider: string, response: object }}
@@ -98,11 +119,21 @@ export async function chatCompletion(messages, opts = {}) {
   let firstReceipt = messages.length;
   while (firstReceipt > 0 && messages[firstReceipt - 1].role === 'tool') firstReceipt--;
   if (firstReceipt < messages.length) {
-    const content = messages.slice(firstReceipt).map(message =>
-      typeof message.content === 'string' && message.content.trim()
-        ? message.content
-        : "i couldn't confirm whether that action completed."
-    ).join('\n');
+    const issuer = messages[firstReceipt - 1];
+    const calls = issuer?.role === 'assistant' && Array.isArray(issuer.tool_calls) ? issuer.tool_calls : [];
+    const receipts = messages.slice(firstReceipt);
+    const issuedIds = new Set(calls.map(call => call?.id));
+    const receiptIds = new Set(receipts.map(receipt => receipt.tool_call_id));
+    // Only a complete, one-to-one result set for the immediately preceding
+    // assistant call batch is evidence. An orphan or stale ID is not a receipt.
+    const linked = calls.length > 0 && calls.length === receipts.length
+      && issuedIds.size === calls.length && receiptIds.size === receipts.length
+      && calls.every(call => typeof call?.id === 'string' && call.id.trim()
+        && call.type === 'function' && typeof call.function?.name === 'string' && call.function.name.trim())
+      && receipts.every(receipt => issuedIds.has(receipt.tool_call_id));
+    const content = linked ? formatToolResult(receipts.map(receipt =>
+      typeof receipt.content === 'string' && receipt.content.trim() ? receipt.content : UNCONFIRMED_ACTION
+    ).join('\n')) : UNCONFIRMED_ACTION;
     return {
       provider: 'tool-results',
       response: { choices: [{ message: { role: 'assistant', content } }] },
@@ -110,6 +141,8 @@ export async function chatCompletion(messages, opts = {}) {
   }
 
   const { tools = null, maxTokens = 600, temperature = 0.7, json = false } = opts;
+  const userTurn = [...messages].reverse().find(message => message.role === 'user');
+  const requiresReceipt = toolReplyGuards.get(userTurn);
   const order = PRIMARY === 'deepseek' ? ['deepseek', 'mistral'] : ['mistral', 'deepseek'];
 
   let lastErr;
@@ -119,7 +152,8 @@ export async function chatCompletion(messages, opts = {}) {
     try {
       const response = await callWithRetry(provider, messages, { tools, maxTokens, temperature, json });
       const message = response.choices?.[0]?.message;
-      if (tools && message && !message.tool_calls?.length && !hasDSMLToolCall(message.content)) {
+      if (tools?.length && message && !message.tool_calls?.length && !hasDSMLToolCall(message.content)
+        && (!requiresReceipt || requiresReceipt(message.content))) {
         // The router returns no-call text directly. With no executable call,
         // there can be no action receipt, regardless of the model's wording.
         message.content = "i haven't performed any action. please clarify the action and target.";
