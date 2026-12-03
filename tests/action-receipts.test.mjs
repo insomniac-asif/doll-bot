@@ -326,6 +326,8 @@ test('ordinary answers outside the receipt whitelist reach the user and conversa
     ['tell me a short story', 'A small fox watched the moon.\nBy morning, it had a new friend.'],
     ['how do you say good morning in Spanish?', 'Buenos dias means good morning in Spanish.'],
     ['hello, how are you?', "Hi! I'm happy to chat. How are you feeling today?"],
+    ['hello Alex', 'Hello Alex! How is your day?'],
+    ['is Alex around?', 'I do not know whether Alex is around.'],
     ['what does ejected mean?', 'Ejected means sent out of a place; it can describe a player leaving a game.'],
     ['why did the player leave the game?', 'The player was ejected for arguing with the referee.'],
     ['tell me about a craft', 'A child made a paper boat.'],
@@ -381,6 +383,88 @@ test('factual Discord moderation explanations remain conversation in either rout
       });
     }
   }
+});
+
+test('informational management replies survive both routes without renewing action context', async t => {
+  for (const active of [false, true]) {
+    for (const [input, output] of [
+      ['what is a ban?', 'A ban prevents a member from rejoining a Discord server.'],
+      ['what is a ban?', 'A ban is when a member is banned from a server.'],
+      ['what is a kick?', 'A kick means a user is removed from a guild but can rejoin.'],
+      ['how do I create a server?', 'A Discord server is created by choosing Create My Own and naming it.'],
+      ['explain how to kick a member', 'To kick a member, open their profile and choose Kick.'],
+    ]) {
+      await t.test(`${active ? 'active context' : 'ordinary chat'}: ${input}`, async () => {
+        const f = await fixture();
+        if (active) {
+          f.state.responses.push(calls(toolCall('kick_member', 'Alex')));
+          await f.chat();
+        }
+        f.message.content = input;
+        f.state.responses.push(completion(output));
+        assert.equal(await f.chat(), output);
+        assert.equal(f.state.requests.length, active ? 2 : 1);
+        assert.equal(f.state.attempts.length, active ? 1 : 0);
+        assert.equal(f.state.actionMarks.length, active ? 1 : 0);
+
+        f.message.content = 'thanks';
+        f.state.responses.push(completion("you're welcome"));
+        await f.chat();
+        assert.ok(f.state.requests.at(-1).messages.some(message =>
+          message.role === 'assistant' && message.content === output));
+      });
+    }
+  }
+});
+
+test('targeted no-call requests require receipts regardless of the completion wording', async t => {
+  for (const active of [false, true]) {
+    for (const [input, output] of [
+      ['eject Alex', 'I showed Alex the door; they are no longer in the guild.'],
+      ['eject Alex', 'They will not be joining us again.'],
+      ['could you eject Alex?', 'They will not be joining us again.'],
+      ['what is a ban? then eject Alex', 'They will not be joining us again.'],
+    ]) {
+      await t.test(`${active ? 'active context' : 'ordinary chat'}: ${input}: ${output}`, async () => {
+        const f = await fixture();
+        if (active) {
+          f.state.responses.push(calls(toolCall('kick_member', 'Blair')));
+          await f.chat();
+        }
+        f.message.content = input;
+        f.state.responses.push(completion(output));
+        const reply = await f.chat();
+        assert.match(reply, /haven't performed any action/);
+        assert.equal(f.state.requests.length, active ? 2 : 1);
+        assert.equal(f.state.attempts.length, active ? 1 : 0);
+        assert.deepEqual(f.state.performed.map(({ user }) => user), active ? ['Blair'] : []);
+
+        f.message.content = 'thanks';
+        f.state.responses.push(completion("you're welcome"));
+        await f.chat();
+        const history = f.state.requests.at(-1).messages.filter(message => message.role === 'assistant');
+        assert.ok(history.some(message => message.content === reply));
+        assert.ok(history.every(message => !message.content.includes(output)));
+      });
+    }
+  }
+});
+
+test('an informational prompt cannot excuse an appended no-call guild outcome', async () => {
+  const f = await fixture();
+  f.message.content = 'what is a ban?';
+  const output = 'A ban prevents rejoining a server. I showed Alex the door; they are no longer in the guild.';
+  f.state.responses.push(completion(output));
+  const reply = await f.chat();
+  assert.match(reply, /haven't performed any action/);
+  assert.equal(f.state.requests.length, 1);
+  assert.equal(f.state.attempts.length, 0);
+  assert.equal(f.state.performed.length, 0);
+  f.message.content = 'thanks';
+  f.state.responses.push(completion("you're welcome"));
+  await f.chat();
+  assert.deepEqual(f.state.requests.at(-1).messages.filter(message => message.role === 'assistant'),
+    [{ role: 'assistant', content: reply }]);
 });
 
 test('no-call guild removal claims remain blocked alongside factual explanations', async t => {

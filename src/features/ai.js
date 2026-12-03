@@ -19,18 +19,39 @@ const conversationHistory = new Map();
 const MAX_HISTORY = 20;
 const UNCONFIRMED_ACTION = "i couldn't confirm whether that action completed. please check the server before retrying.";
 const MODERATION_RESULTS = 'banned|unbanned|kicked|muted|unmuted|timed out|warned|booted|ejected|expelled|removed';
+
+function isInformationalRequest(text) {
+  return /^(?:(?:what|why|when|where|who|which|is|are|does|did)\b|how\s+(?:do|does|can|could|would|should)\b|(?:(?:can|could|would)\s+you\s+)?(?:explain|describe|define)\b|tell\s+me\s+(?:about|how|what)\b)/i.test(text);
+}
+
+// A directive addressed to a cached member needs a receipt even when its verb
+// (or the model's eventual completion wording) is unknown to the tool router.
+function isTargetedRequest(text, guild) {
+  return text.split(/[.!?;]|\s+(?:and|then|also)\s+/i).some(clause => {
+    const directive = clause.trim().replace(/^(?:please\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?)/i, '');
+    if (isInformationalRequest(directive) || /^(?:hi|hey|hello|thanks?|greetings|and|or|also|then)\b/i.test(directive)) return false;
+    return [...guild.members.cache.values()].some(member =>
+      [member.displayName, member.user?.username].some(name => {
+        if (!name) return false;
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`^[a-z]+\\s+@?${escaped}(?=$|\\W)`, 'i').test(directive);
+      }));
+  });
+}
+
 // Receipt enforcement concerns this server's actions, not factual uses of words
 // such as "made" or "was ejected" in an unrelated answer.
 function isServerActionClaim(reply, guild) {
-  // Generic relative clauses and sentence-initial descriptions explain a
+  // Generic member predicates and sentence-initial descriptions explain a
   // moderation state. Remove only that predicate, so an appended action claim
   // still needs a receipt; never exempt the whole answer or user question.
   reply = reply
-    .replace(new RegExp(`\\b(?:(?:a|any) (?:member|user) (?:who|that) is|(?:members|users) (?:who|that) are) (?:${MODERATION_RESULTS})\\b`, 'gi'), '')
+    .replace(new RegExp(`\\b(?:(?:a|an|any|each|every) (?:member|user) (?:(?:who|that) )?is|(?:members|users) (?:(?:who|that) )?are) (?:${MODERATION_RESULTS})\\b`, 'gi'), '')
     .replace(new RegExp(`(^|[.!?]\\s+)(?:${MODERATION_RESULTS}) (?:members|users)(?=\\s+(?:cannot|can|may|must)\\b)`, 'gi'), '$1')
-    .replace(new RegExp(`(^|[.!?]\\s+)being (?:${MODERATION_RESULTS})\\b`, 'gi'), '$1');
+    .replace(new RegExp(`(^|[.!?]\\s+)being (?:${MODERATION_RESULTS})\\b`, 'gi'), '$1')
+    .replace(/\b(?:a|an|any) (?:discord )?(?:server|guild|channel|category|role|embed|panel|invite|message) (?:is|can be) (?:\w+ed|made|set up)(?=\s+(?:by\s+\w+ing|when|if)\b)/gi, '');
   const serverTarget = /\b(server|guild|channel|category|role|embed|panel|invite|message|permissions?|member)\b/i.test(reply);
-  const moderation = new RegExp(`\\b(?:${MODERATION_RESULTS})\\b|\\bno\\s+longer\\s+(?:has|have)\\s+access\\b`, 'i').test(reply);
+  const moderation = new RegExp(`\\b(?:${MODERATION_RESULTS})\\b|\\bno\\s+longer\\s+(?:(?:has|have)\\s+access|(?:in|part of|a member of)\\s+(?:the|this|our)\\s+(?:guild|server))\\b`, 'i').test(reply);
   if (responseIndicatesAction(reply) && serverTarget) return true;
   if (!moderation) return false;
   if (new RegExp(`\\b(?:i|we)(?:['’]ve|\\s+have)?\\s+(?:just\\s+)?(?:${MODERATION_RESULTS})\\b`, 'i').test(reply)) return true;
@@ -140,6 +161,8 @@ export async function chat(message) {
   const speaker = message.member?.displayName || message.author.username;
   const userTurn = { role: 'user', content: `${speaker}: ${cleaned}` };
   const managementRequest = isManagementRequest(cleaned);
+  const actionRequest = (managementRequest && !isInformationalRequest(cleaned))
+    || isTargetedRequest(cleaned, message.guild);
   history.push(userTurn);
   trimHistory(message.channel.id);
   // Capture this invocation's final user turn before ambient/OCR awaits let
@@ -170,8 +193,8 @@ export async function chat(message) {
   // The action-context check keeps multi-step setups (e.g. "make roles" →
   // "name the channel roles" → "now the embed") on the tool path so Doll
   // actually does each step instead of the chat model claiming she did.
-  if (managementRequest || isActionContext(channelId, userId)) {
-    const replyGuard = setToolReplyGuard(userTurn, managementRequest ? false :
+  if (managementRequest || actionRequest || isActionContext(channelId, userId)) {
+    const replyGuard = setToolReplyGuard(userTurn, actionRequest ? false :
       reply => !impliesAction(reply, message.guild) && !isServerActionClaim(reply, message.guild));
     try {
       let reply = await executeToolPath(message, fullSystemPrompt, turnHistory);
@@ -179,7 +202,7 @@ export async function chat(message) {
       if (!replyGuard.noCall) reply = formatToolResult(reply);
       history.push({ role: 'assistant', content: reply });
       trimHistory(channelId);
-      if (managementRequest || !replyGuard.noCall) markActionContext(channelId, userId);
+      if (actionRequest || !replyGuard.noCall) markActionContext(channelId, userId);
       return reply;
     } catch (e) {
       console.error('[AI] Tool path failed:', e.message);
